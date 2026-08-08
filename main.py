@@ -7,6 +7,7 @@ import sqlite3
 import sys
 
 import aiohttp
+import httpx
 from rapidfuzz import process, fuzz
 from nexus_client import NexusClient
 
@@ -17,13 +18,40 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-VK_URL = os.environ["VK_URL"]
 MQTT_HOST = os.environ["MQTT_HOST"]
 MQTT_PORT = int(os.environ.get("MQTT_PORT", "1883"))
-SERVICE_USERNAME = os.environ["MQTT_SERVICE_USERNAME"]
-SERVICE_API_KEY = os.environ["MQTT_SERVICE_API_KEY"]
+# Authentik OAuth (client credentials) — remplace l'ancienne clé API statique
+# MQTT_SERVICE_API_KEY, rejetée par mosquitto-auth-authentik qui exige un vrai JWT
+# Authentik (voir _new_nexus_client ci-dessous, même pattern qu'agent-news/wiki-agent).
+AUTHENTIK_URL = os.environ.get("AUTHENTIK_URL", "https://sso.caronboulme.fr")
+AUTHENTIK_CLIENT_ID = os.environ["AUTHENTIK_CLIENT_ID"]
+AUTHENTIK_CLIENT_SECRET = os.environ["AUTHENTIK_CLIENT_SECRET"]
 
 DATATOURISME_API_KEY = os.environ.get("DATATOURISME_API_KEY")
+
+
+async def _new_nexus_client() -> NexusClient:
+    """Obtient un token OAuth Client Credentials via Authentik et construit un
+    NexusClient authentifié — mosquitto-auth-authentik valide le mot de passe MQTT
+    comme un JWT Authentik, un token frais est donc nécessaire à chaque connexion."""
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        resp = await client.post(
+            f"{AUTHENTIK_URL}/application/o/token/",
+            data={
+                "grant_type": "client_credentials",
+                "client_id": AUTHENTIK_CLIENT_ID,
+                "client_secret": AUTHENTIK_CLIENT_SECRET,
+            },
+        )
+        if resp.status_code != 200:
+            logger.error(f"Échec obtention token OAuth: {resp.status_code} {resp.text}")
+            raise RuntimeError("Cannot get OAuth token")
+        access_token = resp.json()["access_token"]
+
+    return await NexusClient.from_authentik_token(
+        AUTHENTIK_URL, MQTT_HOST, access_token,
+        AUTHENTIK_CLIENT_ID, AUTHENTIK_CLIENT_SECRET, MQTT_PORT,
+    )
 
 COMMUNES_FILE = os.environ.get("COMMUNES_FILE", "/data/communes.json")
 POIS_DB_FILE = os.environ.get("POIS_DB_FILE", "/data/pois.db")
@@ -430,7 +458,7 @@ async def on_user_connected(topic: str, payload):
     nearby_request_topic = f"users/{username}/{session_id}/places/nearby_request"
     nearby_result_topic = f"users/{username}/{session_id}/places/nearby_result"
 
-    nexus = NexusClient.from_api_key(VK_URL, MQTT_HOST, SERVICE_USERNAME, SERVICE_API_KEY, MQTT_PORT)
+    nexus = await _new_nexus_client()
 
     await nexus.publish(
         agent_topics_topic,
@@ -519,47 +547,72 @@ async def on_user_connected(topic: str, payload):
 
     async def on_places_request(t: str, p):
         if not isinstance(p, dict):
+            await nexus.publish(result_topic, {"query": None, "error": "Invalid payload: expected a JSON object"})
             return
         query = (p.get("query") or "").strip()
         if not query:
+            await nexus.publish(result_topic, {"query": query, "error": "Query parameter is required"})
             return
-        n_results = int(p.get("n_results", 3))
 
-        logger.info(f"[{username}] Requête: {query!r}, n={n_results}")
+        try:
+            n_results = int(p.get("n_results", 3))
 
-        async with aiohttp.ClientSession() as session:
-            matches = await _resolve_location(session, query, n_results)
+            logger.info(f"[{username}] Requête: {query!r}, n={n_results}")
+
+            async with aiohttp.ClientSession() as session:
+                matches = await _resolve_location(session, query, n_results)
+        except Exception as e:
+            logger.error(f"[{username}/{session_id}] Erreur lors de la résolution de {query!r}: {e}")
+            await nexus.publish(result_topic, {"query": query, "error": f"Internal error: {e}"})
+            return
 
         await nexus.publish(result_topic, {"results": matches, "query": query})
         logger.info(f"[{username}/{session_id}] Résultat publié ({len(matches)} candidat(s))")
 
     async def on_poi_request(t: str, p):
         if not isinstance(p, dict):
+            await nexus.publish(poi_result_topic, {
+                "location_resolved": None, "results": [],
+                "error": "Invalid payload: expected a JSON object",
+            })
             return
         location = (p.get("location") or "").strip()
         if not location:
+            await nexus.publish(poi_result_topic, {
+                "location_resolved": None, "results": [],
+                "error": "Location parameter is required",
+            })
             return
-        amenity = (p.get("amenity") or "restaurant").strip()
-        cuisine = (p.get("cuisine") or "").strip() or None
-        radius_km = float(p.get("radius_km", 5))
-        n_results = int(p.get("n_results", 5))
 
-        logger.info(f"[{username}] Requête POI: location={location!r}, amenity={amenity!r}, "
-                    f"cuisine={cuisine!r}, radius_km={radius_km}")
+        try:
+            amenity = (p.get("amenity") or "restaurant").strip()
+            cuisine = (p.get("cuisine") or "").strip() or None
+            radius_km = float(p.get("radius_km", 5))
+            n_results = int(p.get("n_results", 5))
 
-        async with aiohttp.ClientSession() as session:
-            location_matches = await _resolve_location(session, location, 1)
-            if not location_matches:
-                await nexus.publish(poi_result_topic, {
-                    "location_resolved": None,
-                    "results": [],
-                    "error": f"Lieu '{location}' introuvable",
-                })
-                return
-            resolved = location_matches[0]
-            poi_results = await _search_poi(
-                session, resolved["lat"], resolved["lon"], radius_km, amenity, cuisine, n_results,
-            )
+            logger.info(f"[{username}] Requête POI: location={location!r}, amenity={amenity!r}, "
+                        f"cuisine={cuisine!r}, radius_km={radius_km}")
+
+            async with aiohttp.ClientSession() as session:
+                location_matches = await _resolve_location(session, location, 1)
+                if not location_matches:
+                    await nexus.publish(poi_result_topic, {
+                        "location_resolved": None,
+                        "results": [],
+                        "error": f"Lieu '{location}' introuvable",
+                    })
+                    return
+                resolved = location_matches[0]
+                poi_results = await _search_poi(
+                    session, resolved["lat"], resolved["lon"], radius_km, amenity, cuisine, n_results,
+                )
+        except Exception as e:
+            logger.error(f"[{username}/{session_id}] Erreur lors de la recherche POI pour {location!r}: {e}")
+            await nexus.publish(poi_result_topic, {
+                "location_resolved": None, "results": [],
+                "error": f"Internal error: {e}",
+            })
+            return
 
         await nexus.publish(poi_result_topic, {
             "location_resolved": {"name": resolved["name"], "lat": resolved["lat"], "lon": resolved["lon"]},
@@ -569,29 +622,46 @@ async def on_user_connected(topic: str, payload):
 
     async def on_nearby_request(t: str, p):
         if not isinstance(p, dict):
+            await nexus.publish(nearby_result_topic, {
+                "location_resolved": None, "results": [],
+                "error": "Invalid payload: expected a JSON object",
+            })
             return
         location = (p.get("location") or "").strip()
         if not location:
+            await nexus.publish(nearby_result_topic, {
+                "location_resolved": None, "results": [],
+                "error": "Location parameter is required",
+            })
             return
-        radius_km = float(p.get("radius_km", 10))
-        n_results = int(p.get("n_results", 10))
 
-        logger.info(f"[{username}] Requête communes proches: location={location!r}, radius_km={radius_km}")
+        try:
+            radius_km = float(p.get("radius_km", 10))
+            n_results = int(p.get("n_results", 10))
 
-        async with aiohttp.ClientSession() as session:
-            location_matches = await _resolve_location(session, location, 1)
-            if not location_matches:
-                await nexus.publish(nearby_result_topic, {
-                    "location_resolved": None,
-                    "results": [],
-                    "error": f"Lieu '{location}' introuvable",
-                })
-                return
-            resolved = location_matches[0]
+            logger.info(f"[{username}] Requête communes proches: location={location!r}, radius_km={radius_km}")
 
-        nearby = _search_nearby_communes(
-            resolved["lat"], resolved["lon"], radius_km, n_results, exclude_name=resolved["name"],
-        )
+            async with aiohttp.ClientSession() as session:
+                location_matches = await _resolve_location(session, location, 1)
+                if not location_matches:
+                    await nexus.publish(nearby_result_topic, {
+                        "location_resolved": None,
+                        "results": [],
+                        "error": f"Lieu '{location}' introuvable",
+                    })
+                    return
+                resolved = location_matches[0]
+
+            nearby = _search_nearby_communes(
+                resolved["lat"], resolved["lon"], radius_km, n_results, exclude_name=resolved["name"],
+            )
+        except Exception as e:
+            logger.error(f"[{username}/{session_id}] Erreur lors de la recherche de communes proches pour {location!r}: {e}")
+            await nexus.publish(nearby_result_topic, {
+                "location_resolved": None, "results": [],
+                "error": f"Internal error: {e}",
+            })
+            return
 
         await nexus.publish(nearby_result_topic, {
             "location_resolved": {"name": resolved["name"], "lat": resolved["lat"], "lon": resolved["lon"]},
@@ -607,7 +677,7 @@ async def on_user_connected(topic: str, payload):
 
 
 async def main():
-    nexus = NexusClient.from_api_key(VK_URL, MQTT_HOST, SERVICE_USERNAME, SERVICE_API_KEY, MQTT_PORT)
+    nexus = await _new_nexus_client()
     nexus.subscribe("common/user_connected", on_user_connected)
     nexus.start_listening()
     logger.info("Places service démarré")
