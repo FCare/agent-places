@@ -14,15 +14,13 @@ COPY build_index.py .
 RUN mkdir -p /data && python build_index.py
 
 COPY build_pois.py .
-# Extrait OSM France (~5 Go) téléchargé et traité au build (~20-30 min) — supprimé en fin
-# de script, seule la base SQLite résultante (bien plus petite) reste dans l'image. Évite
-# toute dépendance à Overpass API (serveur public partagé, sujet à des timeouts) au
-# moment des requêtes. Rafraîchir : reconstruire l'image (idéalement pas plus souvent que
-# hebdomadaire/mensuel, le référentiel POI ne change pas vite).
-RUN python build_pois.py
+# Extrait OSM France (~5 Go) et base POI dans le volume /osm (voir docker-compose.yml) : au démarrage,
+# build_pois.py ne télécharge l'extrait que s'il manque et ne construit la base que si elle manque.
+# Un rebuild de l'image ne retélécharge donc plus rien.
 
 COPY main.py .
+COPY direct_http.py .
 
 ENV PYTHONUNBUFFERED=1
 
-CMD ["python", "main.py"]
+CMD ["sh", "-c", "python build_pois.py && exec python main.py"]

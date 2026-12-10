@@ -20,8 +20,11 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 logger = logging.getLogger(__name__)
 
 PBF_URL = "https://download.geofabrik.de/europe/france-latest.osm.pbf"
-PBF_PATH = "/tmp/france.osm.pbf"
-DB_PATH = "/data/pois.db"
+# Extrait OSM et base POI dans un volume externe (OSM_DIR) : ni téléchargé à chaque build, ni recalculé à chaque
+# démarrage. Absent : téléchargé une fois. Pour rafraîchir : supprimer le .pbf et/ou pois.db du volume.
+OSM_DIR = os.environ.get("OSM_DIR", "/osm")
+PBF_PATH = os.environ.get("OSM_PBF", os.path.join(OSM_DIR, "france-latest.osm.pbf"))
+DB_PATH = os.environ.get("POIS_DB_FILE", os.path.join(OSM_DIR, "pois.db"))
 
 # category (ce que places/poi_request expose côté 'amenity') -> tags OSM (key, value) à
 # matcher. Couvre amenity=*, shop=*, tourism=*, leisure=* — pas juste amenity=* qui rate
@@ -68,7 +71,8 @@ def download_pbf():
     total = int(resp.headers.get("content-length", 0))
     written = 0
     last_log = time.time()
-    with open(PBF_PATH, "wb") as f:
+    part = PBF_PATH + ".part"          # renommé une fois complet : un fichier présent est toujours entier
+    with open(part, "wb") as f:
         for chunk in resp.iter_content(chunk_size=8 * 1024 * 1024):
             f.write(chunk)
             written += len(chunk)
@@ -76,6 +80,7 @@ def download_pbf():
                 pct = 100 * written / total if total else 0
                 logger.info(f"  {written / 1e6:.0f} Mo / {total / 1e6:.0f} Mo ({pct:.0f}%)")
                 last_log = time.time()
+    os.replace(part, PBF_PATH)
     logger.info(f"Téléchargement terminé: {written / 1e6:.0f} Mo")
 
 
@@ -151,11 +156,16 @@ def build_db(pois: list[tuple]):
 
 if __name__ == "__main__":
     try:
-        download_pbf()
+        if os.path.exists(DB_PATH):
+            logger.info(f"Base POI déjà présente ({DB_PATH}) — rien à faire")
+            sys.exit(0)
+        if not os.path.exists(PBF_PATH):
+            download_pbf()
+        else:
+            logger.info(f"Extrait OSM déjà présent ({PBF_PATH}) — pas de téléchargement")
         pois = extract_pois()
         build_db(pois)
-        os.remove(PBF_PATH)
-        logger.info(f"PBF supprimé ({PBF_PATH}) — pipeline terminé")
+        logger.info(f"Base POI construite ({DB_PATH}) — extrait gardé dans le volume")
     except Exception as e:
         logger.error(f"Échec pipeline POI: {e}")
         sys.exit(1)

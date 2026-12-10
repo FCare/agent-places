@@ -11,6 +11,10 @@ services:
       AUTHENTIK_CLIENT_SECRET: ${AUTHENTIK_CLIENT_SECRET}
       LOCAL_MATCH_THRESHOLD: ${LOCAL_MATCH_THRESHOLD:-70}
       DATATOURISME_API_KEY: ${DATATOURISME_API_KEY:-}
+      OSM_DIR: /osm
+      POIS_DB_FILE: /osm/pois.db
+    volumes:
+      - ${OSM_HOST_DIR:-/home/francois/workspace/agents-data/osm}:/osm
     networks:
       - ansible
     restart: unless-stopped
